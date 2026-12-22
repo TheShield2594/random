@@ -1,0 +1,56 @@
+/// Draws beats as a heart monitor would: a spike for each day something was done, and a line that
+/// runs flat until the next one.
+namespace pulse.trace
+
+const WIDTH: i64 = 320
+const FLOOR: i64 = 34
+const EDGE: i64 = 8
+/// The narrowest a spike can be drawn without touching its neighbour.
+const SPIKE: i64 = 9
+const MAX_SPIKES: u64 = 14
+
+/// An SVG of the most recent `days` (ascending) up to `today`. Anything after `due` is drawn as the
+/// late part of the line.
+pub fn svg(days: [i64], due: Option<i64>, today: i64) -> http.SafeHtml {
+    let shown: Vec<i64> = []
+    for i in 0..days.len() {
+        if (i == 0 || days[i] != days[i - 1]) && days[i] <= today { shown.push(days[i]) }
+    }
+    if shown.len() > MAX_SPIKES { shown = shown.slice(shown.len() - MAX_SPIKES, shown.len()) }
+    // At least two weeks wide, so one beat from yesterday isn't stretched across the whole strip.
+    let start = if shown.len() > 0 { std.num.min(shown[0], today - 14) } else { today - 14 }
+    let xs: Vec<i64> = [x_of(day, start, today) for day in shown]
+    // Spread out spikes that would overlap: leftwards from the right edge, then rightwards from the
+    // left one. MAX_SPIKES of them always fit, so the second pass cannot undo the first.
+    let limit = WIDTH - EDGE
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        if xs[i] > limit { xs[i] = limit }
+        limit = xs[i] - SPIKE
+    }
+    let least = EDGE
+    for i in 0..xs.len() {
+        if xs[i] < least { xs[i] = least }
+        least = xs[i] + SPIKE
+    }
+    let line: str = "M0 $FLOOR"
+    let last: i64 = 0
+    for x in xs {
+        line.push("H${x - 4}l2 3 2-29 2 36 2-10")
+        last = x + 4
+    }
+    let out: str = "<svg class=\"trace\" viewBox=\"0 0 $WIDTH 48\" preserveAspectRatio=\"none\" aria-hidden=\"true\">"
+    let flat_from = WIDTH
+    if due is .Some(d) && d < today && xs.len() > 0 {
+        flat_from = std.num.max(last, x_of(d, start, today))
+    }
+    out.push("<path class=\"beats\" d=\"${line}H$flat_from\"/>")
+    if flat_from < WIDTH { out.push("<path class=\"late\" d=\"M$flat_from ${FLOOR}H$WIDTH\"/>") }
+    out.push("</svg>")
+    http.SafeHtml.raw_trusted(move out)
+}
+
+priv fn x_of(day: i64, start: i64, today: i64) -> i64 {
+    EDGE + (day - start) * (WIDTH - 2 * EDGE) / std.num.max(1, today - start)
+}

@@ -1,0 +1,162 @@
+/// Whole requests against the real routes and an in-memory database. No sockets.
+namespace pulse.app
+
+/// Noon UTC on 2026-03-10, whatever the machine says.
+priv layer Noon: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_773_144_000_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer Counted: std.sys.Random {
+    let n: Atomic<u64> = Atomic.new<u64>(0)
+    fn bytes(len: u64) -> Vec<u8> {
+        let k = n.fetch_add(1, .AcqRel).to_u8()
+        [k for _ in 0..len]
+    }
+}
+
+priv fn config(password: str) -> Config {
+    Config { tz: time.TimeZone.utc(), password: if password.len() > 0 { .Some(password.clone()) } else { .None } }
+}
+
+priv fn post(path: str, form: str) -> http.TestReq {
+    http.TestReq.post(path).header("Content-Type", "application/x-www-form-urlencoded").body_text(form)
+}
+
+priv fn text(r: http.TestRes) -> str { r.body_text() ?? "" }
+
+priv fn location(r: http.TestRes) -> str {
+    match r.header("Location") { .Some(v) => v.to_owned(), .None => "" }
+}
+
+test "add, tap, undo" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        provide { Web(config("")) } {
+            assert text(http.call_req(http.TestReq.get("/"))).contains("When did I last")
+            let added = http.call_req(post("/things", "name=Water+plants&every=&on=2026-03-01"))
+            assert added.status == 303 && location(added) == "/"
+            let home = text(http.call_req(http.TestReq.get("/")))
+            assert home.contains("Water plants") && home.contains("9 days ago") && home.contains("Still learning")
+
+            let tap = http.call_req(post("/t/water-plants/beat", "back=home"))
+            assert location(tap) == "/?done=2"
+            assert text(http.call_req(http.TestReq.get("/?done=2"))).contains("Recorded: Water plants")
+            assert location(http.call_req(post("/t/water-plants/beat", "back=home"))) == "/?done=2"
+
+            assert http.call_req(post("/beats/2/delete", "back=home")).status == 303
+            assert text(http.call_req(http.TestReq.get("/"))).contains("9 days ago")
+        }
+    }
+}
+
+test "a slipped rhythm is overdue on the page, in the feed and in the API" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        let t = pulse.store.add("Oil, chain; bike", .None)?
+        for day in [20_485i64, 20_495, 20_505] {
+            let _ = pulse.store.beat(t.id, day * 86_400, "")?
+        }
+        provide { Web(config("")) } {
+            let home = text(http.call_req(http.TestReq.get("/")))
+            assert home.contains("<h2>Overdue <span>1</span>") && home.contains("class=\"late\"")
+            assert home.contains("usually every 10 days")
+
+            let cal = pulse.store.key("calendar")?
+            assert http.call_req(http.TestReq.get("/calendar.ics")).status == 403
+            assert http.call_req(http.TestReq.get("/calendar.ics?key=nope")).status == 403
+            let feed = text(http.call_req(http.TestReq.get("/calendar.ics?key=$cal")))
+            assert feed.contains("SUMMARY:Oil\\, chain\\; bike\r\n")
+            assert feed.contains("DTSTART;VALUE=DATE:20260310\r\n")
+
+            let api = pulse.store.key("api")?
+            assert http.call_req(http.TestReq.get("/api/things")).status == 401
+            let list = http.call_req(http.TestReq.get("/api/things").bearer(api))
+            assert text(list).contains("\"state\":\"overdue\"")
+            assert http.call_req(http.TestReq.post("/api/things/oil-chain-bike/beat").bearer(api)).status == 200
+            assert http.call_req(http.TestReq.post("/api/things/nope/beat").bearer(api)).status == 404
+            assert text(http.call_req(http.TestReq.get("/"))).contains("On rhythm")
+        }
+    }
+}
+
+test "what people type is escaped" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        provide { Web(config("")) } {
+            let _ = http.call_req(post("/things", "name=%3Cscript%3E%22x%22&every=3&on="))
+            let _ = http.call_req(post("/t/script-x/beat", "on=2026-03-02&note=%3Cb%3Ehi"))
+            let home = text(http.call_req(http.TestReq.get("/")))
+            let page = text(http.call_req(http.TestReq.get("/t/script-x")))
+            assert !home.contains("<script") && !page.contains("<script") && !page.contains("<b>hi")
+            assert page.contains("&lt;b&gt;hi") && page.contains("value=\"&lt;script&gt;&quot;x&quot;\"")
+        }
+    }
+}
+
+test "bad input is refused and nothing is saved" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        provide { Web(config("")) } {
+            for form in ["name=", "name=+++", "name=A&every=0", "name=A&every=x", "name=A&every=99999", "name=A&on=2026-03-11", "name=A&on=soon", ""] {
+                assert http.call_req(post("/things", form)).status == 400
+            }
+            assert pulse.store.all()?.len() == 0
+            assert http.call_req(http.TestReq.get("/t/nope")).status == 404
+            assert http.call_req(post("/beats/99/delete", "")).status == 303
+        }
+    }
+}
+
+test "another site cannot post here" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        provide { Web(config("")) } {
+            assert http.call_req(post("/things", "name=A").header("Sec-Fetch-Site", "cross-site")).status == 403
+            assert http.call_req(post("/things", "name=A").header("Origin", "https://evil.example")).status == 403
+            assert http.call_req(post("/things", "name=A").header("Sec-Fetch-Site", "same-origin")).status == 303
+        }
+    }
+}
+
+test "a password guards every page, and changing it signs everyone out" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        let _ = pulse.store.add("Secret", .None)?
+        let cookie = ""
+        provide { Web(config("correct horse")) } {
+            for path in ["/", "/settings", "/export.json"] {
+                let r = http.call_req(http.TestReq.get(path))
+                assert r.status == 303 && location(r) == "/login"
+            }
+            assert location(http.call_req(http.TestReq.get("/t/secret"))) == "/login?to=secret"
+            assert location(http.call_req(post("/t/secret/delete", ""))) == "/login"
+            assert http.call_req(post("/login", "password=wrong")).status == 401
+            assert location(http.call_req(post("/login", "password=correct+horse&to=//evil.example"))) == "/"
+
+            let ok = http.call_req(post("/login", "password=correct+horse&to=secret"))
+            assert ok.status == 303 && location(ok) == "/t/secret"
+            let .Some(set) = ok.header("Set-Cookie") else { assert false; return }
+            assert set.contains("HttpOnly") && set.contains("SameSite=Lax")
+            let owned = set.to_owned()
+            cookie = owned.split(";")[0].clone()
+            assert text(http.call_req(http.TestReq.get("/").header("Cookie", cookie))).contains("Secret")
+            assert http.call_req(http.TestReq.get("/").header("Cookie", "${cookie}0")).status == 303
+        }
+        provide { Web(config("another horse")) } {
+            assert http.call_req(http.TestReq.get("/").header("Cookie", cookie)).status == 303
+        }
+    }
+}
+
+test "guessing the password is slowed down" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        provide { Web(config("correct horse")) } {
+            for _ in 0..10 { assert http.call_req(post("/login", "password=guess")).status == 401 }
+            assert http.call_req(post("/login", "password=correct+horse")).status == 429
+        }
+    }
+}

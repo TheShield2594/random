@@ -1,0 +1,7 @@
+.blood/
+/pulse.bin
+*.db
+*.db-wal
+*.db-shm
+*.o
+.env

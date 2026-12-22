@@ -1,0 +1,14 @@
+services:
+  pulse:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "4747:4747"
+    environment:
+      PULSE_PASSWORD: ${PULSE_PASSWORD:?set PULSE_PASSWORD in .env}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - pulse:/data
+
+volumes:
+  pulse:

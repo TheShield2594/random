@@ -1,0 +1,74 @@
+/// The arithmetic behind Pulse. Everything here is pure and works in whole local days, so doing
+/// something twice in one day is one beat and a daily habit is not "overdue" at breakfast.
+namespace pulse.rhythm
+
+/// How many recent gaps the usual rhythm is learned from. Older habits stop counting.
+const RECENT_GAPS: u64 = 8
+/// Two gaps, so three different days, before Pulse claims to know a rhythm.
+const MIN_GAPS: u64 = 2
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Overdue,
+    Soon,
+    Steady,
+    Learning,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub state: State,
+    /// Days since the last beat.
+    pub since: Option<i64>,
+    /// The usual gap in days, chosen by the user or learned.
+    pub every: Option<i64>,
+    /// The local day number the next beat is expected on.
+    pub due: Option<i64>,
+}
+
+/// The gaps between consecutive different days. `days` is ascending.
+pub fn gaps(days: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 1..days.len() {
+        let gap = days[i] - days[i - 1]
+        if gap > 0 { out.push(gap) }
+    }
+    out
+}
+
+/// The median of the most recent gaps. A median ignores the one month you were travelling.
+pub fn learned(days: [i64]) -> Option<i64> {
+    let all = gaps(days)
+    if all.len() < MIN_GAPS { return .None }
+    let from = if all.len() > RECENT_GAPS { all.len() - RECENT_GAPS } else { 0 }
+    let recent = all.slice(from, all.len())
+    recent.sort()
+    let mid = recent.len() / 2
+    if recent.len() % 2 == 1 {
+        .Some(recent[mid])
+    } else {
+        .Some((recent[mid - 1] + recent[mid] + 1) / 2)
+    }
+}
+
+/// Where a thing stands on day `today`. A rhythm the user set is a deadline; a learned one gets a
+/// quarter of itself as slack, since half of all gaps are longer than the median.
+pub fn read(days: [i64], chosen: Option<i64>, today: i64) -> Reading {
+    let every = if chosen is .Some(n) { Option.Some(n) } else { learned(days) }
+    if days.len() == 0 {
+        return Reading { state: .Learning, since: .None, every, due: .None }
+    }
+    let since = std.num.max(0, today - days[days.len() - 1])
+    let .Some(n) = every else {
+        return Reading { state: .Learning, since: .Some(since), every: .None, due: .None }
+    }
+    let slack = if chosen is .Some(_) { 0 } else { n / 4 }
+    let state: State = if since > n + slack {
+        .Overdue
+    } else if since >= n - n / 5 {
+        .Soon
+    } else {
+        .Steady
+    }
+    Reading { state, since: .Some(since), every: .Some(n), due: .Some(today - since + n) }
+}

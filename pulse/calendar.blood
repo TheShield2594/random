@@ -1,0 +1,48 @@
+/// The iCalendar feed (RFC 5545): one all-day event per thing, on the day it is next expected.
+namespace pulse.calendar
+
+const LINE: u64 = 73
+
+/// Escapes text and folds it into lines of at most 75 bytes, never inside a character.
+priv fn line(mut out: str, name: str, value: str) {
+    let whole: str = "$name:"
+    for c in value.chars() {
+        if c == '\\' || c == ';' || c == ',' {
+            whole.push("\\")
+            whole.push_char(c)
+        } else if c >= ' ' {
+            whole.push_char(c)
+        } else {
+            whole.push(" ")
+        }
+    }
+    let at: u64 = 0
+    while whole.len() - at > LINE {
+        let cut = whole.floor_char_boundary(at + LINE)
+        out.push(whole[at..cut])
+        out.push("\r\n ")
+        at = cut
+    }
+    out.push(whole[at..])
+    out.push("\r\n")
+}
+
+priv fn compact(day: i64) -> str { pulse.days.iso(day).replace("-", "") }
+
+/// Overdue things sit on today, so they stay in front of you instead of scrolling into the past.
+pub fn feed(cards: Vec<pulse.views.Card>, today: i64) -> str {
+    let out: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//pulse//pulse//EN\r\nX-WR-CALNAME:Pulse\r\nREFRESH-INTERVAL;VALUE=DURATION:PT6H\r\nX-PUBLISHED-TTL:PT6H\r\n"
+    for c in cards {
+        if c.reading.due is .Some(due) {
+            let day = std.num.max(due, today)
+            out.push("BEGIN:VEVENT\r\nUID:thing-${c.record.thing.id}@pulse\r\n")
+            out.push("DTSTAMP:${compact(today)}T000000Z\r\n")
+            out.push("DTSTART;VALUE=DATE:${compact(day)}\r\nDTEND;VALUE=DATE:${compact(day + 1)}\r\n")
+            line(mut out, "SUMMARY", c.record.thing.name)
+            if c.reading.since is .Some(n) { line(mut out, "DESCRIPTION", "Last done ${pulse.days.ago(n)}") }
+            out.push("TRANSP:TRANSPARENT\r\nEND:VEVENT\r\n")
+        }
+    }
+    out.push("END:VCALENDAR\r\n")
+    out
+}

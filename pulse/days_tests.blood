@@ -1,0 +1,28 @@
+namespace pulse.days
+
+test "the same instant is a different day in a different zone" {
+    let ny = time.TimeZone.fixed(-18_000, "EST")
+    // 2026-01-02T03:00:00Z is still the evening of the 1st in New York.
+    assert iso(of(1_767_322_800, time.TimeZone.utc())) == "2026-01-02"
+    assert iso(of(1_767_322_800, ny)) == "2026-01-01"
+}
+
+test "noon lands back on its own day" (seed: u64, mut random: std.Tape) {
+    let hours = random.pick(27).to_i64() - 12
+    let tz = time.TimeZone.fixed((hours * 3_600).to_i32(), "X")
+    let day = random.pick(40_000).to_i64()
+    assert of(noon(day, tz), tz) == day
+}
+
+test "dates are read strictly" {
+    assert parse("1970-01-02") == .Some(1)
+    assert parse("2026-02-30") is .None
+    assert parse("yesterday") is .None
+}
+
+test "words" {
+    assert ago(0) == "today" && ago(1) == "yesterday" && ago(12) == "12 days ago"
+    assert ago(90) == "3 months ago"
+    assert every(7) == "every week" && every(1) == "every day"
+    assert long(0) == "Thu 1 Jan 1970"
+}

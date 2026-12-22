@@ -1,0 +1,453 @@
+/// The routes. A page answers a `GET`; every change is a `POST` that redirects, so reloading a
+/// page never records anything.
+namespace pulse.app
+
+pub struct Config {
+    pub tz: time.TimeZone,
+    /// `None` leaves the pages open to whoever can reach the port.
+    pub password: Option<str>,
+}
+
+const HOME: u32 = 0
+const ADD: u32 = 1
+const THING: u32 = 2
+const BEAT: u32 = 3
+const EDIT: u32 = 4
+const DELETE: u32 = 5
+const UNBEAT: u32 = 6
+const LOGIN: u32 = 7
+const LOGIN_POST: u32 = 8
+const LOGOUT: u32 = 9
+const SETTINGS: u32 = 10
+const RESET: u32 = 11
+const EXPORT: u32 = 12
+const STYLE: u32 = 13
+const ICON: u32 = 14
+const MANIFEST: u32 = 15
+const CALENDAR: u32 = 16
+const HEALTH: u32 = 17
+const API_THINGS: u32 = 18
+const API_BEAT: u32 = 19
+
+const COOKIE: str = "pulse"
+const SESSION_SECS: i64 = 7_776_000
+const TRIES_PER_MINUTE: u64 = 10
+const MAX_EVERY: u64 = 3_650
+const CSP: str = "default-src 'none'; style-src 'self'; img-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+// What the JSON endpoints answer
+
+@derive(std.Json)
+pub struct ThingOut {
+    slug: str,
+    name: str,
+    state: str,
+    every_days: Option<i64>,
+    chosen: bool,
+    days_since: Option<i64>,
+    last: Option<str>,
+    due: Option<str>,
+}
+
+@derive(std.Json)
+pub struct BeatOut {
+    slug: str,
+    at: str,
+}
+
+@derive(std.Json)
+pub struct ExportBeat {
+    at: str,
+    note: str,
+}
+
+@derive(std.Json)
+pub struct ExportThing {
+    slug: str,
+    name: str,
+    every_days: Option<i64>,
+    beats: Vec<ExportBeat>,
+}
+
+@derive(std.Json)
+pub struct Export {
+    exported_at: str,
+    things: Vec<ExportThing>,
+}
+
+priv fn stamp(at: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 })
+}
+
+priv fn thing_out(c: pulse.views.Card) -> ThingOut {
+    let n = c.record.beats.len()
+    ThingOut {
+        slug: c.record.thing.slug.clone(),
+        name: c.record.thing.name.clone(),
+        state: match c.reading.state {
+            .Overdue => "overdue",
+            .Soon => "soon",
+            .Steady => "steady",
+            .Learning => "learning",
+        },
+        every_days: c.reading.every,
+        chosen: c.record.thing.every is .Some(_),
+        days_since: c.reading.since,
+        last: if n > 0 { .Some(stamp(c.record.beats[n - 1].at)) } else { .None },
+        due: if c.reading.due is .Some(d) { .Some(pulse.days.iso(d)) } else { .None },
+    }
+}
+
+// Requests
+
+@derive(Copy)
+priv struct Ctx {
+    now: i64,
+    today: i64,
+}
+
+priv fn fields(req: http.Request) -> Vec<(str, str)> {
+    http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "")
+}
+
+priv fn field(form: Vec<(str, str)>, name: str) -> str {
+    let raw = http.Form.get_cloned(form, name) ?? ""
+    raw.trim()
+}
+
+priv fn query(req: http.Request, name: str) -> str {
+    let q: str = std.bytes.to_str(req.query()) ?? ""
+    std.url.query_param(q, name) ?? ""
+}
+
+priv fn id_param(req: http.Request) -> i64 {
+    std.num.parse_i64(req.param(0) ?? "") ?? 0
+}
+
+/// A blank rhythm means "learn it". Anything else has to be a sensible number of days.
+priv fn read_every(text: str) -> Result<Option<i64>, str> {
+    if text.len() == 0 { return .Ok(.None) }
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > MAX_EVERY { return .Err("The rhythm has to be a whole number of days from 1 to $MAX_EVERY.") }
+    .Ok(.Some(n.to_i64()))
+}
+
+priv fn name_problem(name: str) -> str {
+    if name.len() == 0 { return "Give it a name." }
+    let n: u64 = 0
+    for _ in name.chars() { n += 1 }
+    if n > pulse.store.MAX_NAME { "Keep the name under ${pulse.store.MAX_NAME} characters." } else { "" }
+}
+
+/// When a form says something happened: now for today or a blank date, else noon on that day.
+priv fn read_when(text: str, ctx: Ctx, cfg: Config) -> Result<Option<i64>, str> {
+    if text.len() == 0 { return .Ok(.None) }
+    let .Some(day) = pulse.days.parse(text) else { return .Err("That date isn't one Pulse can read.") }
+    if day > ctx.today { return .Err("That day hasn't happened yet.") }
+    if day < 0 { return .Err("Pulse only goes back to 1970.") }
+    .Ok(if day == ctx.today { .None } else { .Some(pulse.days.noon(day, cfg.tz)) })
+}
+
+/// Whether a browser says this `POST` came from another site.
+priv fn cross_site(req: http.Request) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site != "same-origin" && site != "none" }
+    let .Some(origin) = req.header("Origin") else { return false }
+    let host = req.header("Host") ?? ""
+    origin != "http://$host" && origin != "https://$host"
+}
+
+priv fn is_https(req: http.Request) -> bool {
+    (req.header("X-Forwarded-Proto") ?? "") == "https"
+}
+
+// Answers
+
+priv fn see(path: str) -> http.Response { http.Response.empty(303).with_header("Location", path) }
+
+priv fn oops(status: u16, title: str, detail: str) -> http.Response {
+    http.Response.html(status, pulse.views.problem(title, detail))
+}
+
+priv fn missing() -> http.Response { oops(404, "Not here", "There's nothing at this address. It may have been deleted.") }
+
+priv fn file(content_type: str, body: str) -> http.Response {
+    http.Response.ok(body.clone()).with_content_type(content_type).with_header("Cache-Control", "max-age=3600")
+}
+
+// Signing in
+
+priv fn session_secret(password: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    // The password is part of the key, so changing it signs every device out.
+    "${pulse.store.key("session")?}:$password"
+}
+
+priv fn signed_in(req: http.Request, cfg: Config, now: i64) -> bool
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let .Some(password) = cfg.password.clone() else { return true }
+    let .Some(cookie) = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) else { return false }
+    let secret = session_secret(password)?
+    let .Some(until) = http.Cookie.verify(secret, cookie) else { return false }
+    (std.num.parse_i64(until) ?? 0) > now
+}
+
+priv fn with_session(move r: http.Response, value: str, max_age: u64, https: bool) -> http.Response {
+    let options = http.CookieOptions { secure: https, max_age: .Some(max_age) }
+    let .Some(line) = http.Cookie.format(COOKIE, value, options) else { return move r }
+    r.with_header("Set-Cookie", line)
+}
+
+/// A page to return to after signing in. Only a thing's own page is allowed, never another site.
+priv fn safe_slug(to: str) -> str {
+    if to.len() > 0 && pulse.store.slugify(to) == to { to.clone() } else { "" }
+}
+
+priv fn login(req: http.Request, cfg: Config, now: i64, allowed: bool) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let .Some(password) = cfg.password.clone() else { return see("/") }
+    let form = fields(req)
+    let to = safe_slug(field(form, "to"))
+    if !allowed { return http.Response.html(429, pulse.views.login(to, "Too many tries. Wait a minute.")) }
+    // Not trimmed: spaces can be part of a password.
+    let given = http.Form.get_cloned(form, "password") ?? ""
+    // Hashing first makes both sides the same length, so the comparison gives nothing away.
+    if !std.crypto.ct_eq(std.hash.blake3(given), std.hash.blake3(password)) {
+        return http.Response.html(401, pulse.views.login(to, "That isn't the password."))
+    }
+    let token = http.Cookie.sign(session_secret(password)?, "${now + SESSION_SECS}")
+    let path = if to.len() > 0 { "/t/$to" } else { "/" }
+    with_session(see(path), token, SESSION_SECS.to_u64(), is_https(req))
+}
+
+// The work
+
+priv fn cards(cfg: Config, today: i64) -> Vec<pulse.views.Card> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<pulse.views.Card> = []
+    for record in move pulse.store.all()? {
+        out.push(pulse.views.card(move record, cfg.tz, today))
+    }
+    // Soonest due first. Things with no rhythm yet go by name.
+    out.sort_by { a, b =>
+        match (a.reading.due, b.reading.due) {
+            (.Some(x), .Some(y)) => x.cmp(y),
+            _ => a.record.thing.slug.cmp(b.record.thing.slug),
+        }
+    }
+    out
+}
+
+priv fn done_notice(req: http.Request) -> Option<pulse.views.Done> needs { sql.Db } fails { sql.Error } {
+    let id = std.num.parse_i64(query(req, "done")) ?? 0
+    if id == 0 { return .None }
+    let .Some(name) = pulse.store.beat_name(id)? else { return .None }
+    .Some(pulse.views.Done { id, name: move name })
+}
+
+priv fn add(req: http.Request, cfg: Config, ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let form = fields(req)
+    let name = field(form, "name")
+    let wrong = name_problem(name)
+    if wrong.len() > 0 { return oops(400, "Couldn't add that", wrong) }
+    let every = match read_every(field(form, "every")) {
+        .Ok(v) => v,
+        .Err(why) => return oops(400, "Couldn't add that", why),
+    }
+    let on = field(form, "on")
+    let at = match read_when(on, ctx, cfg) {
+        .Ok(v) => v ?? ctx.now,
+        .Err(why) => return oops(400, "Couldn't add that", why),
+    }
+    let thing = pulse.store.add(name, every)?
+    if on.len() > 0 { let _ = pulse.store.beat(thing.id, at, "")? }
+    see("/")
+}
+
+priv fn beat(req: http.Request, cfg: Config, ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let slug = req.param(0) ?? ""
+    let .Some(found) = pulse.store.find(slug)? else { return missing() }
+    let form = fields(req)
+    let note = field(form, "note")
+    if note.len() > pulse.store.MAX_NOTE * 4 { return oops(400, "Couldn't record that", "That note is too long.") }
+    let when = match read_when(field(form, "on"), ctx, cfg) {
+        .Ok(v) => v,
+        .Err(why) => return oops(400, "Couldn't record that", why),
+    }
+    let saved = match when {
+        .Some(at) => pulse.store.beat(found.thing.id, at, note)?,
+        .None => pulse.store.beat_now(found.thing.id, ctx.now, note)?,
+    }
+    if field(form, "back") == "home" { see("/?done=${saved.id}") } else { see("/t/$slug?done=${saved.id}") }
+}
+
+priv fn edit(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let slug = req.param(0) ?? ""
+    let .Some(found) = pulse.store.find(slug)? else { return missing() }
+    let form = fields(req)
+    let name = field(form, "name")
+    let wrong = name_problem(name)
+    if wrong.len() > 0 { return oops(400, "Couldn't save that", wrong) }
+    match read_every(field(form, "every")) {
+        .Ok(every) => pulse.store.edit(found.thing.id, name, every)?,
+        .Err(why) => return oops(400, "Couldn't save that", why),
+    }
+    see("/t/$slug")
+}
+
+priv fn settings(req: http.Request, cfg: Config) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let scheme = if is_https(req) { "https" } else { "http" }
+    http.Response.html(200, pulse.views.settings(pulse.views.SettingsPage {
+        origin: "$scheme://${req.header("Host") ?? "localhost"}",
+        api_key: pulse.store.key("api")?,
+        calendar_key: pulse.store.key("calendar")?,
+        has_password: cfg.password is .Some(_),
+    }))
+}
+
+priv fn export(now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let things: Vec<ExportThing> = []
+    for r in pulse.store.all()? {
+        let beats: Vec<ExportBeat> = [ExportBeat { at: stamp(b.at), note: b.note.clone() } for b in r.beats]
+        things.push(ExportThing { slug: r.thing.slug.clone(), name: r.thing.name.clone(), every_days: r.thing.every, beats: move beats })
+    }
+    http.Response.json(200, Export { exported_at: stamp(now), things: move things })
+}
+
+/// The endpoints for programs. Each one checks its own key.
+priv fn answer_program(req: http.Request, cfg: Config, ctx: Ctx) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    if req.route_id() == CALENDAR {
+        if !std.crypto.ct_eq(query(req, "key"), pulse.store.key("calendar")?) {
+            return http.Response.text(403, move "wrong key\n")
+        }
+        return http.Response.ok(pulse.calendar.feed(cards(cfg, ctx.today)?, ctx.today)).with_content_type("text/calendar; charset=utf-8")
+    }
+    if !std.crypto.ct_eq(req.bearer() ?? "", pulse.store.key("api")?) {
+        return http.Response.error_json(401, "unauthorized", "send the key from Settings as a bearer token")
+    }
+    if req.route_id() == API_THINGS {
+        let out: Vec<ThingOut> = [thing_out(c) for c in cards(cfg, ctx.today)?]
+        return http.Response.json(200, out)
+    }
+    let slug = req.param(0) ?? ""
+    let .Some(found) = pulse.store.find(slug)? else {
+        return http.Response.error_json(404, "not_found", "no thing has that address")
+    }
+    let saved = pulse.store.beat_now(found.thing.id, ctx.now, "")?
+    http.Response.json(200, BeatOut { slug, at: stamp(saved.at) })
+}
+
+/// The pages behind the password.
+priv fn answer_person(req: http.Request, cfg: Config, ctx: Ctx) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let route = req.route_id()
+    if route == HOME {
+        http.Response.html(200, pulse.views.home(cards(cfg, ctx.today)?, done_notice(req)?, ctx.today))
+    } else if route == ADD {
+        add(req, cfg, ctx)?
+    } else if route == THING {
+        let .Some(found) = pulse.store.find(req.param(0) ?? "")? else { return missing() }
+        http.Response.html(200, pulse.views.thing(pulse.views.card(move found, cfg.tz, ctx.today), done_notice(req)?, ctx.today))
+    } else if route == BEAT {
+        beat(req, cfg, ctx)?
+    } else if route == EDIT {
+        edit(req)?
+    } else if route == DELETE {
+        let .Some(found) = pulse.store.find(req.param(0) ?? "")? else { return missing() }
+        pulse.store.remove(found.thing.id)?
+        see("/")
+    } else if route == UNBEAT {
+        let slug = pulse.store.unbeat(id_param(req))? ?? ""
+        if slug.len() == 0 || field(fields(req), "back") == "home" { see("/") } else { see("/t/$slug") }
+    } else if route == SETTINGS {
+        settings(req, cfg)?
+    } else if route == RESET {
+        pulse.store.reset_keys()?
+        see("/settings")
+    } else if route == EXPORT {
+        export(ctx.now)?
+    } else {
+        missing()
+    }
+}
+
+priv fn answer(req: http.Request, cfg: Config, ctx: Ctx, may_try: bool) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let route = req.route_id()
+    if route == STYLE { return file("text/css; charset=utf-8", pulse.assets.STYLE) }
+    if route == ICON { return file("image/svg+xml", pulse.assets.ICON) }
+    if route == MANIFEST { return file("application/manifest+json", pulse.assets.MANIFEST) }
+    if route == HEALTH {
+        let _ = sql"SELECT 1".scalar<i64>()?
+        return http.Response.ok(move "ok\n")
+    }
+    if route == CALENDAR || route == API_THINGS || route == API_BEAT { return answer_program(req, cfg, ctx)? }
+    if req.method() is .Post && cross_site(req) {
+        return oops(403, "Blocked", "Another site tried to change something here.")
+    }
+    if route == LOGIN { return http.Response.html(200, pulse.views.login(safe_slug(query(req, "to")), "")) }
+    if route == LOGIN_POST { return login(req, cfg, ctx.now, may_try)? }
+    if route == LOGOUT { return with_session(see("/login"), "", 0, is_https(req)) }
+    if !signed_in(req, cfg, ctx.now)? {
+        return if route == THING { see("/login?to=${safe_slug(req.param(0) ?? "")}") } else { see("/login") }
+    }
+    answer_person(req, cfg, ctx)?
+}
+
+priv fn broken(why: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pulse: $why")
+    oops(500, "Something broke", "Pulse couldn't read or save its data. The server's log says why.")
+}
+
+pub layer Web(move cfg: Config): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    /// Sign-in attempts in the current minute.
+    let minute: Atomic<i64> = Atomic.new<i64>(0)
+    let tries: Atomic<u64> = Atomic.new<u64>(0)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HOME)?
+        b.add(.Post, "/things", ADD)?
+        b.add(.Get, "/t/{slug}", THING)?
+        b.add(.Post, "/t/{slug}/beat", BEAT)?
+        b.add(.Post, "/t/{slug}/edit", EDIT)?
+        b.add(.Post, "/t/{slug}/delete", DELETE)?
+        b.add(.Post, "/beats/{id}/delete", UNBEAT)?
+        b.add(.Get, "/login", LOGIN)?
+        b.add(.Post, "/login", LOGIN_POST)?
+        b.add(.Post, "/logout", LOGOUT)?
+        b.add(.Get, "/settings", SETTINGS)?
+        b.add(.Post, "/settings/reset", RESET)?
+        b.add(.Get, "/export.json", EXPORT)?
+        b.add(.Get, "/style.css", STYLE)?
+        b.add(.Get, "/icon.svg", ICON)?
+        b.add(.Get, "/manifest.webmanifest", MANIFEST)?
+        b.add(.Get, "/calendar.ics", CALENDAR)?
+        b.add(.Get, "/healthz", HEALTH)?
+        b.add(.Get, "/api/things", API_THINGS)?
+        b.add(.Post, "/api/things/{slug}/beat", API_BEAT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let now = std.i64.div_floor(std.time.wall_ns(), 1_000_000_000)
+        let ctx = Ctx { now, today: pulse.days.of(now, cfg.tz) }
+        let may_try = true
+        if req.route_id() == LOGIN_POST {
+            if minute.swap(now / 60, .AcqRel) != now / 60 { tries.store(0, .Release) }
+            may_try = tries.fetch_add(1, .AcqRel) < TRIES_PER_MINUTE
+        }
+        let res = try {
+            answer(req, cfg, ctx, may_try)?
+        } catch {
+            std.os.Errno { code, .. } => broken("no randomness, errno $code"),
+            e => broken(std.text.show(e)),
+        }
+        if res.header("Cache-Control") is .None { res = res.with_header("Cache-Control", "no-store") }
+        res.with_header("Content-Security-Policy", CSP).with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
+    }
+}

@@ -1,0 +1,10 @@
+namespace pulse.calendar
+
+test "long lines fold inside 75 bytes and unfold to the same text" (seed: u64, mut random: std.Tape) {
+    let name: str = ""
+    for _ in 0..random.pick(200) { name.push(if random.pick(2) == 0 { "é" } else { "x" }) }
+    let out: str = ""
+    line(mut out, "SUMMARY", name)
+    for part in out.split("\r\n") { assert part.len() <= 75 }
+    assert out.replace("\r\n ", "") == "SUMMARY:$name\r\n"
+}

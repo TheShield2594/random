@@ -1,0 +1,118 @@
+/// Pulse: a self-hosted answer to "when did I last do that?".
+namespace pulse
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = r#"Pulse remembers when you last did things and learns how often you do them.
+
+usage: pulse [--help | --version]
+
+Settings come from the environment:
+  PULSE_PASSWORD  password for the web pages, at least 8 characters
+  PULSE_DB        database file (default pulse.db)
+  PULSE_HOST      IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 for all)
+  PULSE_PORT      port to listen on (default 4747)
+  PULSE_OPEN      set to 1 to allow other machines in without a password
+  TZ              time zone such as Europe/Paris (default UTC)
+"#
+
+/// Why Pulse did not start.
+priv struct Stop {
+    message: str,
+}
+
+priv struct Setup {
+    db: str,
+    host: str,
+    addr: u32,
+    port: u16,
+    password: Option<str>,
+    tz: time.TimeZone,
+}
+
+/// A variable's value, or `fallback` when it is unset or blank.
+priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.len() > 0 { move v } else { fallback.clone() }
+}
+
+priv fn read_zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { Stop } {
+    if name == "UTC" { return time.TimeZone.utc() }
+    let hint = "TZ=$name isn't a time zone this machine knows. Use a name such as Europe/Paris, and install tzdata if it's missing."
+    if !time.is_valid_zone_name(name) { fail Stop { message: move hint } }
+    // Many zone names are links to others, which `time.load_system` refuses to follow.
+    try {
+        time.TimeZone.parse(std.sys.Fs.read(std.path.join("/usr/share/zoneinfo", name))?)?
+    } catch {
+        _ => fail Stop { message: move hint },
+    }
+}
+
+priv fn read_setup() -> Setup needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let host = env("PULSE_HOST", "127.0.0.1")
+    let addr: u32 = match http.parse_ip(host) {
+        .Some(http.Ip.V4 { addr }) => addr,
+        _ => fail Stop { message: "PULSE_HOST=$host isn't an IPv4 address." },
+    }
+    let port_text = env("PULSE_PORT", "4747")
+    let port = std.num.parse_u64(port_text) ?? 0
+    if port == 0 || port > 65_535 { fail Stop { message: "PULSE_PORT=$port_text isn't a port." } }
+    let given = env("PULSE_PASSWORD", "")
+    if given.len() > 0 && given.len() < 8 { fail Stop { message: "PULSE_PASSWORD needs at least 8 characters." } }
+    let password: Option<str> = if given.len() > 0 { .Some(move given) } else { .None }
+    // 127.0.0.0/8 never leaves this machine.
+    if password is .None && addr >> 24 != 127 && env("PULSE_OPEN", "") != "1" {
+        fail Stop { message: "Listening on $host lets other machines in. Set PULSE_PASSWORD, or PULSE_OPEN=1 if something else guards it." }
+    }
+    Setup { db: env("PULSE_DB", "pulse.db"), host: move host, addr, port: port.to_u16(), password: move password, tz: read_zone(env("TZ", "UTC"))? }
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { Stop, sql.Error, std.sys.IoError }
+{
+    let Setup { db, host, addr, port, password, tz } = read_setup()?
+    provide { sql.sqlite.Open(db, .{}) } {
+        // A tap that was answered should survive a power cut.
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        pulse.store.open()?
+        let config = pulse.app.Config { tz: move tz, password: move password }
+        provide { pulse.app.Web(move config) } {
+            let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+            defer { std.sys.Signals.close(move signals) ?? () }
+            let listener = http.listen_on(addr, port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            std.sys.Stdio.eprintln("Pulse is at http://$host:$port, keeping its data in $db")
+            let options = http.ServeOptions { addr, config: http.Config { max_body: 65_536 } }
+            http.serve_on_signals(listener, signals, options, { _ => http.TickAction.Continue }) catch {
+                std.sys.IoError { kind, .. } => fail Stop { message: "the server stopped: ${std.text.show(kind)}" },
+                e => fail Stop { message: "two routes clash: ${std.text.show(e)}" },
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let first = std.sys.Env.arg(0) ?? ""
+        if first == "--version" {
+            std.sys.Stdio.write_out("pulse $VERSION\n") ?? ()
+            return 0
+        }
+        if first.len() > 0 {
+            std.sys.Stdio.write_out(HELP) ?? ()
+            return if first == "--help" || first == "-h" { 0 } else { 2 }
+        }
+        let why: str = try {
+            run()?
+            ""
+        } catch {
+            Stop { message } => message,
+            std.sys.IoError { kind, .. } => "couldn't listen on that address and port: ${std.text.show(kind)}",
+            sql.Error.Busy => "the database is in use by another program",
+            e => "couldn't open the database: ${std.text.show(e)}",
+        }
+        if why.len() == 0 { return 0 }
+        std.sys.Stdio.eprintln("pulse: $why")
+        1
+    }
+}

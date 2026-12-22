@@ -1,0 +1,54 @@
+/// Conversions between Unix seconds and the user's local calendar, and the words for them.
+namespace pulse.days
+
+pub fn of(at: i64, tz: time.TimeZone) -> i64 {
+    std.i64.div_floor(at + tz.offset_at(at).offset_secs.to_i64(), 86_400)
+}
+
+/// Noon on a local day, as Unix seconds. Noon exists on every day in every zone.
+pub fn noon(day: i64, tz: time.TimeZone) -> i64 {
+    let local = day * 86_400 + 43_200
+    local - tz.offset_at(local).offset_secs.to_i64()
+}
+
+/// Reads the `YYYY-MM-DD` a date input sends.
+pub fn parse(text: str) -> Option<i64> {
+    try {
+        .Some(std.time.days_from_civil(std.time.parse_date(text)?))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn iso(day: i64) -> str { std.time.format_date(std.time.civil_from_days(day)) }
+
+/// `Tue 3 Mar 2026`
+pub fn long(day: i64) -> str {
+    let d = std.time.civil_from_days(day)
+    let week = std.time.weekday_short(std.time.weekday(d))
+    let month = std.time.month_short(d.month)
+    let n: u8 = d.day
+    let year: i32 = d.year
+    "$week $n $month $year"
+}
+
+/// `1 day`, `12 days`, `3 months`: round units once days stop meaning much.
+pub fn span(n: i64) -> str {
+    if n == 1 {
+        "1 day"
+    } else if n < 60 {
+        "$n days"
+    } else if n < 730 {
+        "${(n + 15) / 30} months"
+    } else {
+        "${(n + 182) / 365} years"
+    }
+}
+
+pub fn ago(n: i64) -> str {
+    if n <= 0 { "today" } else if n == 1 { "yesterday" } else { "${span(n)} ago" }
+}
+
+pub fn every(n: i64) -> str {
+    if n == 1 { "every day" } else if n == 7 { "every week" } else { "every ${span(n)}" }
+}

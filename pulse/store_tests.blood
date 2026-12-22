@@ -1,0 +1,67 @@
+namespace pulse.store
+
+test "slugs are plain and unique, and renaming keeps them" {
+    assert slugify("  Water the PLANTS! (2nd floor)") == "water-the-plants-2nd-floor"
+    assert slugify("水やり") == "thing"
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open()?
+        let a = add("Call mum", .None)?
+        let b = add("Call Mum", .Some(7))?
+        assert a.slug == "call-mum" && b.slug == "call-mum-2"
+        edit(a.id, "Ring mum", .Some(3))?
+        let .Some(found) = find("call-mum")? else { assert false; return }
+        assert found.thing.name == "Ring mum" && found.thing.every == .Some(3)
+    }
+}
+
+test "beats are grouped with their thing, oldest first" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open()?
+        let a = add("A", .None)?
+        let b = add("B", .None)?
+        let c = add("C", .None)?
+        let _ = beat(c.id, 50, "")?
+        let _ = beat(a.id, 900, "second")?
+        let _ = beat(a.id, 100, "first")?
+        let rows = all()?
+        assert rows.len() == 3
+        assert rows[0].beats.len() == 2 && rows[0].beats[0].note == "first"
+        assert rows[1].thing.id == b.id && rows[1].beats.len() == 0
+        assert rows[2].beats.len() == 1
+    }
+}
+
+test "a double tap counts once and undo forgets it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open()?
+        let a = add("A", .None)?
+        let first = beat_now(a.id, 1_000, "")?
+        assert beat_now(a.id, 1_030, "")?.id == first.id
+        assert beat_now(a.id, 1_100, "")?.id != first.id
+        assert unbeat(first.id)? == .Some("a")
+        assert unbeat(first.id)? is .None
+        assert all()?[0].beats.len() == 1
+    }
+}
+
+test "deleting a thing deletes its beats" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open()?
+        let a = add("A", .None)?
+        let _ = beat(a.id, 5, "")?
+        remove(a.id)?
+        assert sql"SELECT count(*) FROM beats".scalar<i64>()? == 0
+    }
+}
+
+test "a note just after a tap joins it, and a different note is a new beat" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open()?
+        let a = add("A", .None)?
+        let first = beat_now(a.id, 1_000, "")?
+        let noted = beat_now(a.id, 1_010, "blue")?
+        assert noted.id == first.id && noted.note == "blue" && noted.at == 1_000
+        assert beat_now(a.id, 1_020, "blue")?.id == first.id
+        assert beat_now(a.id, 1_030, "green")?.id != first.id
+    }
+}

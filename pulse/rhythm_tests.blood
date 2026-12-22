@@ -1,0 +1,50 @@
+namespace pulse.rhythm
+
+test "a rhythm needs three different days" {
+    assert learned([10, 20]) is .None
+    assert learned([10, 10, 10, 20]) is .None
+    assert learned([10, 20, 30]) == .Some(10)
+}
+
+test "one long absence does not move the median" {
+    assert learned([0, 7, 14, 60, 67, 74]) == .Some(7)
+}
+
+test "old habits are forgotten" {
+    let days: Vec<i64> = [0, 1, 2, 3, 4, 5]
+    let at: i64 = 5
+    for _ in 0..8 {
+        at += 30
+        days.push(at)
+    }
+    assert learned(days) == .Some(30)
+}
+
+test "a daily habit is due the next day and overdue the day after" {
+    assert read([100], .Some(1), 100).state == .Steady
+    assert read([100], .Some(1), 101).state == .Soon
+    assert read([100], .Some(1), 102).state == .Overdue
+}
+
+test "learned rhythms get slack and chosen ones do not" {
+    let days: Vec<i64> = [0, 20, 40]
+    assert read(days, .None, 65).state == .Soon
+    assert read(days, .None, 66).state == .Overdue
+    assert read(days, .Some(20), 61).state == .Overdue
+    assert read(days, .None, 50).due == .Some(60)
+}
+
+test "nothing is late before it has a rhythm" {
+    assert read([], .Some(5), 900).state == .Learning
+    assert read([0], .None, 900).state == .Learning
+}
+
+test "days since only moves a thing towards overdue" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(400).to_i64() + 1
+    let a = random.pick(900).to_i64()
+    let b = a + random.pick(900).to_i64()
+    let rank = read([0], .Some(n), a).state
+    let later = read([0], .Some(n), b).state
+    assert !(rank is .Overdue) || later is .Overdue
+    assert !(rank is .Soon) || !(later is .Steady)
+}

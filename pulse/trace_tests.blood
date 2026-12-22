@@ -1,0 +1,35 @@
+namespace pulse.trace
+
+/// The x of every spike, read back out of the path.
+priv fn spikes(svg: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let parts = svg.split("l2 3")
+    for i in 1..parts.len() {
+        let before = parts[i - 1].split("H")
+        out.push((std.num.parse_i64(before[before.len() - 1]) ?? -99) + 4)
+    }
+    out
+}
+
+test "nothing done is a flat line" {
+    let s = svg([], .None, 100).into_str()
+    assert spikes(s).len() == 0 && s.contains("M0 34H320") && !s.contains("late")
+}
+
+test "spikes stay in order and on the strip, however bunched up" (seed: u64, mut random: std.Tape) {
+    let today = 5_000i64
+    let days: Vec<i64> = []
+    let d = today - 1 - random.pick(900).to_i64()
+    while d <= today {
+        days.push(d)
+        d += random.pick(40).to_i64()
+        if days.len() > 60 { break }
+    }
+    let due = days[days.len() - 1] + 3
+    let xs = spikes(svg(days, .Some(due), today).into_str())
+    assert xs.len() > 0 && xs.len() <= MAX_SPIKES
+    for i in 0..xs.len() {
+        assert xs[i] >= 4 && xs[i] <= WIDTH - EDGE
+        if i > 0 { assert xs[i] - xs[i - 1] >= SPIKE }
+    }
+}

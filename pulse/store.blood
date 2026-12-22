@@ -1,0 +1,147 @@
+/// Everything Pulse remembers, in SQLite.
+namespace pulse.store
+
+pub const MAX_NAME: u64 = 80
+pub const MAX_NOTE: u64 = 280
+
+@derive(sql.Row, Eq, Show)
+pub struct Thing {
+    pub id: i64,
+    pub slug: str,
+    pub name: str,
+    /// The rhythm the user chose, in days. `None` learns it.
+    pub every: Option<i64>,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Beat {
+    pub id: i64,
+    pub thing_id: i64,
+    pub at: i64,
+    pub note: str,
+}
+
+/// A thing with its beats, oldest first.
+pub struct Record {
+    pub thing: Thing,
+    pub beats: Vec<Beat>,
+}
+
+pub fn open() needs { sql.Db } fails { sql.Error } {
+    let migrations: Vec<sql.Migration> = [
+        sql.Migration { version: 1, name: "create_things", up: "CREATE TABLE things(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, every INTEGER)" },
+        sql.Migration { version: 2, name: "create_beats", up: "CREATE TABLE beats(id INTEGER PRIMARY KEY AUTOINCREMENT, thing_id INTEGER NOT NULL REFERENCES things(id) ON DELETE CASCADE, at INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '')" },
+        sql.Migration { version: 3, name: "index_beats", up: "CREATE INDEX beats_by_thing ON beats(thing_id, at)" },
+        sql.Migration { version: 4, name: "create_settings", up: "CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)" },
+    ]
+    let _ = sql.migrate(migrations)?
+}
+
+pub fn all() -> Vec<Record> needs { sql.Db } fails { sql.Error } {
+    let things = sql"SELECT id, slug, name, every FROM things ORDER BY id".query_as<Thing>()?
+    let beats = sql"SELECT id, thing_id, at, note FROM beats ORDER BY thing_id, at, id".query_as<Beat>()?
+    let out: Vec<Record> = Vec.with_capacity(things.len())
+    for thing in move things {
+        out.push(Record { thing: move thing, beats: [] })
+    }
+    // Both lists are in thing order, so one pass pairs them up.
+    let i: u64 = 0
+    for beat in move beats {
+        while i < out.len() && out[i].thing.id < beat.thing_id { i += 1 }
+        if i < out.len() && out[i].thing.id == beat.thing_id { out[i].beats.push(move beat) }
+    }
+    out
+}
+
+pub fn find(slug: str) -> Option<Record> needs { sql.Db } fails { sql.Error } {
+    let .Some(thing) = sql"SELECT id, slug, name, every FROM things WHERE slug = $slug".query_opt<Thing>()? else {
+        return .None
+    }
+    let beats = sql"SELECT id, thing_id, at, note FROM beats WHERE thing_id = ${thing.id} ORDER BY at, id".query_as<Beat>()?
+    .Some(Record { thing: move thing, beats: move beats })
+}
+
+/// Lowercase letters and digits with single dashes between them. A name with none becomes `thing`.
+pub fn slugify(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in name.chars() {
+        let lower: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') {
+            if gap && out.len() > 0 { out.push("-") }
+            gap = false
+            out.push_char(std.text.Char(lower))
+        } else {
+            gap = true
+        }
+    }
+    if out.len() == 0 { "thing" } else { move out }
+}
+
+pub fn add(name: str, every: Option<i64>) -> Thing needs { sql.Db } fails { sql.Error } {
+    let base = slugify(name)
+    let slug = base.clone()
+    let n: u64 = 2
+    while sql"SELECT id FROM things WHERE slug = $slug".scalar_opt<i64>()? is .Some(_) {
+        slug = "$base-$n"
+        n += 1
+    }
+    sql"INSERT INTO things(slug, name, every) VALUES($slug, $name, $every) RETURNING id, slug, name, every".returning_one<Thing>()?
+}
+
+/// Renames a thing. Its address stays the same, so bookmarks and scripts keep working.
+pub fn edit(id: i64, name: str, every: Option<i64>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE things SET name = $name, every = $every WHERE id = $id".exec()?
+}
+
+pub fn remove(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM things WHERE id = $id".exec()?
+}
+
+pub fn beat(thing_id: i64, at: i64, note: str) -> Beat needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO beats(thing_id, at, note) VALUES($thing_id, $at, $note) RETURNING id, thing_id, at, note".returning_one<Beat>()?
+}
+
+/// Records "just now". A repeat within a minute answers the first beat again, so a double tap or
+/// a retried request counts once. A note that arrives late joins the beat it follows.
+pub fn beat_now(thing_id: i64, now: i64, note: str) -> Beat needs { sql.Db } fails { sql.Error } {
+    let since = now - 60
+    let recent = sql"SELECT id, thing_id, at, note FROM beats WHERE thing_id = $thing_id AND at > $since AND at <= $now ORDER BY at DESC LIMIT 1".query_opt<Beat>()?
+    if move recent is .Some(b) && (note.len() == 0 || b.note.len() == 0 || b.note == note) {
+        if note.len() == 0 { return move b }
+        return sql"UPDATE beats SET note = $note WHERE id = ${b.id} RETURNING id, thing_id, at, note".returning_one<Beat>()?
+    }
+    beat(thing_id, now, note)?
+}
+
+/// Forgets a beat and answers the slug of the thing it belonged to.
+pub fn unbeat(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let slug = sql"SELECT t.slug FROM beats b JOIN things t ON t.id = b.thing_id WHERE b.id = $id".scalar_opt<str>()?
+    let _ = sql"DELETE FROM beats WHERE id = $id".exec()?
+    slug
+}
+
+/// The name of the thing beat `id` belongs to, for the undo notice.
+pub fn beat_name(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT t.name FROM beats b JOIN things t ON t.id = b.thing_id WHERE b.id = $id".scalar_opt<str>()?
+}
+
+priv fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(24)?
+    let out: str = ""
+    std.enc.push_hex(mut out, raw, raw.len())
+    out
+}
+
+/// The random key stored under `name`, made on first use.
+pub fn key(name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if sql"SELECT value FROM settings WHERE name = $name".scalar_opt<str>()? is .Some(v) { return v.clone() }
+    let fresh = secret()?
+    let _ = sql"INSERT INTO settings(name, value) VALUES($name, $fresh)".exec()?
+    fresh
+}
+
+/// Forgets every key, so new ones are made: old links, scripts and sign-ins stop working.
+pub fn reset_keys() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM settings WHERE name IN ('session', 'api', 'calendar')".exec()?
+}

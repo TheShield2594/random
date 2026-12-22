@@ -1,0 +1,260 @@
+/// The pages. Text that came from a person only reaches HTML through `text` and `attr`.
+namespace pulse.views
+
+/// One thing as a page shows it.
+pub struct Card {
+    pub record: pulse.store.Record,
+    /// The local day of every beat, oldest first.
+    pub days: Vec<i64>,
+    pub reading: pulse.rhythm.Reading,
+}
+
+pub fn card(move record: pulse.store.Record, tz: time.TimeZone, today: i64) -> Card {
+    let days: Vec<i64> = [pulse.days.of(b.at, tz) for b in record.beats]
+    let reading = pulse.rhythm.read(days, record.thing.every, today)
+    Card { record: move record, days: move days, reading }
+}
+
+priv fn begin(title: str, nav: bool) -> http.HtmlBuf {
+    let b = http.HtmlBuf.new()
+    b.raw(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>"#)
+    b.text(title)
+    b.raw(r#"</title><link rel="stylesheet" href="/style.css"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="manifest" href="/manifest.webmanifest"></head><body>"#)
+    if nav { b.raw(r#"<header class="top"><a class="brand" href="/">Pulse</a><nav><a href="/settings">Settings</a></nav></header>"#) }
+    b.raw("<main>")
+    b
+}
+
+priv fn end(move b: http.HtmlBuf) -> http.SafeHtml {
+    b.raw("</main></body></html>")
+    b.finish()
+}
+
+/// ` name="value"`, or nothing when the value cannot be written as one.
+priv fn put(mut b: http.HtmlBuf, name: str, value: str) {
+    let _ = b.attr(name, value)
+}
+
+priv fn state_class(s: pulse.rhythm.State) -> str {
+    match s {
+        .Overdue => "overdue",
+        .Soon => "soon",
+        .Steady => "steady",
+        .Learning => "learning",
+    }
+}
+
+/// "12 days ago · learned: every 10 days".
+priv fn when(mut b: http.HtmlBuf, c: Card) {
+    b.raw(r#"<p class="when"><b>"#)
+    match c.reading.since {
+        .Some(n) => b.text(pulse.days.ago(n)),
+        .None => b.text("never yet"),
+    }
+    b.raw("</b>")
+    match c.reading.every {
+        .Some(n) => {
+            b.text(if c.record.thing.every is .Some(_) { ", aiming for " } else { ", usually " })
+            b.text(pulse.days.every(n))
+        }
+        .None => {
+            let left = 3 - std.num.min(2, pulse.rhythm.gaps(c.days).len() + if c.days.len() > 0 { 1 } else { 0 })
+            b.text(if left == 1 { ", once more to learn the rhythm" } else { ", $left more times to learn the rhythm" })
+        }
+    }
+    b.raw("</p>")
+}
+
+priv fn strip(mut b: http.HtmlBuf, c: Card, today: i64) {
+    b.raw(r#"<div class="strip">"#)
+    b.safe(pulse.trace.svg(c.days, c.reading.due, today))
+    b.raw("</div>")
+}
+
+priv fn row(mut b: http.HtmlBuf, c: Card, today: i64) {
+    let slug = c.record.thing.slug[..]
+    b.raw("<li")
+    put(mut b, "class", "thing ${state_class(c.reading.state)}")
+    b.raw(r#"><div class="what"><a class="name""#)
+    put(mut b, "href", "/t/$slug")
+    b.raw(">")
+    b.text(c.record.thing.name)
+    b.raw("</a>")
+    when(mut b, c)
+    b.raw("</div>")
+    strip(mut b, c, today)
+    b.raw(r#"<form method="post""#)
+    put(mut b, "action", "/t/$slug/beat")
+    b.raw(r#"><input type="hidden" name="back" value="home"><button"#)
+    put(mut b, "aria-label", "Did it: ${c.record.thing.name}")
+    b.raw(">Did it</button></form></li>")
+}
+
+/// What was just recorded, with a way to take it back.
+pub struct Done {
+    pub id: i64,
+    pub name: str,
+}
+
+priv fn notice(mut b: http.HtmlBuf, done: Option<Done>, back: str) {
+    if done is .Some(d) {
+        b.raw(r#"<div class="notice" role="status"><span>Recorded: "#)
+        b.text(d.name)
+        b.raw(r#"</span><form method="post" action="/beats/"#)
+        b.i64(d.id)
+        b.raw(r#"/delete"><input type="hidden" name="back""#)
+        put(mut b, "value", back)
+        b.raw(r#"><button class="plain">Undo</button></form></div>"#)
+    }
+}
+
+priv fn group(mut b: http.HtmlBuf, title: str, state: pulse.rhythm.State, cards: Vec<Card>, today: i64) {
+    let n: u64 = 0
+    for c in cards {
+        if c.reading.state == state { n += 1 }
+    }
+    if n == 0 { return }
+    b.raw("<h2>")
+    b.text(title)
+    b.raw(" <span>")
+    b.u64(n)
+    b.raw(r#"</span></h2><ul class="things">"#)
+    for c in cards {
+        if c.reading.state == state { row(mut b, c, today) }
+    }
+    b.raw("</ul>")
+}
+
+/// The fields for a new thing or an edited one.
+priv fn thing_fields(mut b: http.HtmlBuf, name: str, every: Option<i64>) {
+    b.raw(r#"<label class="wide">What is it?<input name="name" required maxlength="80" autocomplete="off" placeholder="Change the furnace filter""#)
+    if name.len() > 0 { put(mut b, "value", name) }
+    b.raw(r#"></label><label>Every how many days? <small>optional</small><input name="every" type="number" inputmode="numeric" min="1" max="3650" placeholder="Learn it""#)
+    if every is .Some(n) { put(mut b, "value", "$n") }
+    b.raw("></label>")
+}
+
+pub fn home(cards: Vec<Card>, done: Option<Done>, today: i64) -> http.SafeHtml {
+    let b = begin("Pulse", true)
+    notice(mut b, done, "home")
+    if cards.len() == 0 {
+        b.raw(r#"<h1>When did I last…?</h1><p>Add something you do now and then but never on a schedule. Tap <b>Did it</b> whenever you do it. After three different days Pulse knows your usual rhythm and tells you when you've slipped.</p>"#)
+    }
+    group(mut b, "Overdue", .Overdue, cards, today)
+    group(mut b, "Due about now", .Soon, cards, today)
+    group(mut b, "On rhythm", .Steady, cards, today)
+    group(mut b, "Still learning", .Learning, cards, today)
+    b.raw(if cards.len() == 0 { "<details open>" } else { "<details>" })
+    b.raw(r#"<summary>Add a thing</summary><form class="fields" method="post" action="/things">"#)
+    thing_fields(mut b, "", .None)
+    b.raw(r#"<label>Last done <small>optional</small><input name="on" type="date""#)
+    put(mut b, "max", pulse.days.iso(today))
+    b.raw("></label><button>Add</button></form></details>")
+    end(move b)
+}
+
+pub fn thing(c: Card, done: Option<Done>, today: i64) -> http.SafeHtml {
+    let t = c.record.thing.clone()
+    let slug = t.slug.clone()
+    let b = begin(t.name, true)
+    notice(mut b, done, slug)
+    b.raw("<div")
+    put(mut b, "class", "big ${state_class(c.reading.state)}")
+    b.raw("><h1>")
+    b.text(t.name)
+    b.raw("</h1>")
+    when(mut b, c)
+    if c.reading.due is .Some(day) && day >= today {
+        b.raw(r#"<p class="when">Next expected "#)
+        b.text(pulse.days.long(day))
+        b.raw("</p>")
+    }
+    strip(mut b, c, today)
+    b.raw(r#"</div><form class="fields" method="post""#)
+    put(mut b, "action", "/t/$slug/beat")
+    b.raw(r#"><label>When<input name="on" type="date" required"#)
+    put(mut b, "value", pulse.days.iso(today))
+    put(mut b, "max", pulse.days.iso(today))
+    b.raw(r#"></label><label>Note <small>optional</small><input name="note" maxlength="280" autocomplete="off"></label><button>Did it</button></form>"#)
+
+    if c.days.len() > 0 {
+        b.raw("<h2>History <span>")
+        b.u64(c.days.len())
+        b.raw("</span></h2><table><thead><tr><th>Day</th><th>Gap</th><th>Note</th><th></th></tr></thead><tbody>")
+        let i = c.days.len()
+        while i > 0 {
+            i -= 1
+            b.raw("<tr><td>")
+            b.text(pulse.days.long(c.days[i]))
+            b.raw("</td><td>")
+            if i > 0 {
+                let gap = c.days[i] - c.days[i - 1]
+                b.text(if gap == 0 { "same day" } else { pulse.days.span(gap) })
+            }
+            b.raw(r#"</td><td class="note">"#)
+            b.text(c.record.beats[i].note)
+            b.raw(r#"</td><td><form method="post" action="/beats/"#)
+            b.i64(c.record.beats[i].id)
+            b.raw(r#"/delete"><input type="hidden" name="back""#)
+            put(mut b, "value", slug)
+            b.raw(r#"><button class="plain""#)
+            put(mut b, "aria-label", "Remove ${pulse.days.long(c.days[i])}")
+            b.raw(">Remove</button></form></td></tr>")
+        }
+        b.raw("</tbody></table>")
+    }
+
+    b.raw(r#"<details><summary>Edit</summary><form class="fields" method="post""#)
+    put(mut b, "action", "/t/$slug/edit")
+    b.raw(">")
+    thing_fields(mut b, t.name, t.every)
+    b.raw(r#"<button>Save</button></form></details><details><summary>Delete</summary><form method="post""#)
+    put(mut b, "action", "/t/$slug/delete")
+    b.raw(r#"><p>This deletes the thing and its whole history. It can't be undone.</p><button class="danger">Delete for good</button></form></details>"#)
+    end(move b)
+}
+
+pub struct SettingsPage {
+    /// Where the browser reached Pulse, such as `https://pulse.example.com`.
+    pub origin: str,
+    pub api_key: str,
+    pub calendar_key: str,
+    pub has_password: bool,
+}
+
+pub fn settings(s: SettingsPage) -> http.SafeHtml {
+    let b = begin("Settings · Pulse", true)
+    b.raw(r#"<h1>Settings</h1><h2>Calendar</h2><p>Subscribe to this address in any calendar app to see what's due. Anyone with the address can read it.</p><pre>"#)
+    b.text("${s.origin}/calendar.ics?key=${s.calendar_key}")
+    b.raw(r#"</pre><h2>Shortcuts and scripts</h2><p>Record something from a phone shortcut, a smart button or a script. Swap in the last part of the thing's address.</p><pre>"#)
+    b.text("curl -X POST -H 'Authorization: Bearer ${s.api_key}' \\\n  ${s.origin}/api/things/furnace-filter/beat")
+    b.raw("</pre><p>")
+    b.raw(r#"The same key reads everything as JSON from <code>/api/things</code>.</p><h2>Your data</h2><p><a href="/export.json" download="pulse.json">Download everything as JSON</a></p><h2>Access</h2>"#)
+    b.raw(r#"<form method="post" action="/settings/reset"><p>Make new keys and sign out every device. Calendars and scripts using the old keys stop working.</p><button class="danger">Reset keys</button></form>"#)
+    if s.has_password { b.raw(r#"<form method="post" action="/logout"><p></p><button class="quiet">Sign out</button></form>"#) }
+    end(move b)
+}
+
+pub fn login(to: str, wrong: str) -> http.SafeHtml {
+    let b = begin("Sign in · Pulse", false)
+    b.raw(r#"<div class="login"><h1>Pulse</h1>"#)
+    if wrong.len() > 0 {
+        b.raw(r#"<div class="notice bad" role="alert">"#)
+        b.text(wrong)
+        b.raw("</div>")
+    }
+    b.raw(r#"<form method="post" action="/login"><input type="hidden" name="to""#)
+    put(mut b, "value", to)
+    b.raw(r#"><label>Password<input name="password" type="password" required autofocus autocomplete="current-password"></label><button>Sign in</button></form></div>"#)
+    end(move b)
+}
+
+pub fn problem(title: str, detail: str) -> http.SafeHtml {
+    let b = begin(title, true)
+    b.raw("<h1>")
+    b.text(title)
+    b.raw("</h1><p>")
+    b.text(detail)
+    b.raw(r#"</p><p><a href="/">Back to everything</a></p>"#)
+    end(move b)
+}

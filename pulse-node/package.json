@@ -1,0 +1,9 @@
+{
+  "name": "pulse-node",
+  "version": "0.1.0",
+  "description": "The Node.js port of Pulse, kept to compare with the Blood version",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": { "start": "node --disable-warning=ExperimentalWarning main.js" }
+}

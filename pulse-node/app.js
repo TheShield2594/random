@@ -75,11 +75,13 @@ export function createApp({ store, offset, password }) {
     return !!found && same(found[2], sign(found[1])) && Number(found[1]) > now;
   }
 
+  // Soonest due first, then things with no rhythm yet by name.
   const cards = (today) =>
-    store.all().map((r) => views.card(r, offset, today)).sort((a, b) =>
-      a.reading.due !== null && b.reading.due !== null
-        ? a.reading.due - b.reading.due
-        : a.thing.slug < b.thing.slug ? -1 : a.thing.slug > b.thing.slug ? 1 : 0);
+    store.all().map((r) => views.card(r, offset, today)).sort((a, b) => {
+      const [x, y] = [a.reading.due ?? Infinity, b.reading.due ?? Infinity];
+      if (x !== y) return x - y;
+      return x === Infinity && a.thing.slug < b.thing.slug ? -1 : x === Infinity ? 1 : 0;
+    });
 
   function readWhen(value, today) {
     if (!value) return null;

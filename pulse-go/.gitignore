@@ -1,0 +1,4 @@
+/pulse-go
+*.db
+*.db-wal
+*.db-shm

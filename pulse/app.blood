@@ -227,11 +227,13 @@ priv fn cards(cfg: Config, today: i64) -> Vec<pulse.views.Card> needs { sql.Db }
     for record in move pulse.store.all()? {
         out.push(pulse.views.card(move record, cfg.tz, today))
     }
-    // Soonest due first. Things with no rhythm yet go by name.
+    // Soonest due first, then things with no rhythm yet by name.
     out.sort_by { a, b =>
         match (a.reading.due, b.reading.due) {
             (.Some(x), .Some(y)) => x.cmp(y),
-            _ => a.record.thing.slug.cmp(b.record.thing.slug),
+            (.Some(_), .None) => .Less,
+            (.None, .Some(_)) => .Greater,
+            (.None, .None) => a.record.thing.slug.cmp(b.record.thing.slug),
         }
     }
     out

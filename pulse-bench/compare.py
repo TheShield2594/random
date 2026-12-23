@@ -1,14 +1,10 @@
-"""Sends the same requests to the Blood and Node versions and reports any answer that differs.
+"""Sends the same requests to every version of Pulse and reports answers that differ from the first.
 
-usage: python3 compare.py PATH_TO_BLOOD_BINARY
+usage: python3 compare.py NAME=COMMAND NAME=COMMAND...
 """
-import datetime, json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import datetime, os, re, shlex, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SERVERS = {
-    "blood": [os.path.abspath(sys.argv[1])],
-    "node": ["node", "--disable-warning=ExperimentalWarning", f"{HERE}/main.js"],
-}
+SERVERS = {name: shlex.split(cmd) for name, cmd in (arg.split("=", 1) for arg in sys.argv[1:])}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -114,16 +110,19 @@ def run(name, port, password, script):
 
 
 bad = total = 0
+base, *others = SERVERS
 for password, script in [("", scenario), ("correct horse", locked)]:
-    a, b = (run(n, 4861 + i, password, script) for i, n in enumerate(SERVERS))
-    for (what, x), (_, y) in zip(a, b, strict=True):
-        total += 1
-        if x[:3] != y[:3]:
+    got = {n: run(n, 4861 + i, password, script) for i, n in enumerate(SERVERS)}
+    for name in others:
+        for (what, x), (_, y) in zip(got[base], got[name], strict=True):
+            total += 1
+            if x[:3] == y[:3]:
+                continue
             bad += 1
-            print("DIFFERENT", what)
-            for i in range(3):
-                if x[i] != y[i]:
-                    n = next((j for j, (p, q) in enumerate(zip(str(x[i]), str(y[i]))) if p != q), 0) if i == 2 else 0
-                    print("  blood:", str(x[i])[max(0, n - 60):n + 200], "\n  node: ", str(y[i])[max(0, n - 60):n + 200])
-print(f"{total} answers compared, {bad} different")
+            print(f"DIFFERENT {name}: {what}")
+            for p, q in zip(map(str, x[:3]), map(str, y[:3])):
+                if p != q:
+                    n = next((j for j, (c, d) in enumerate(zip(p, q)) if c != d), 0)
+                    print(f"  {base}: {p[max(0, n - 60):n + 100]}\n  {name}: {q[max(0, n - 60):n + 100]}")
+print(f"{total} answers compared with {base}, {bad} different")
 sys.exit(bad > 0)

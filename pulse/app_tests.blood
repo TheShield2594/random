@@ -82,6 +82,19 @@ test "a slipped rhythm is overdue on the page, in the feed and in the API" {
     }
 }
 
+test "the longest overdue comes first, whatever is listed between" {
+    provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        pulse.store.open()?
+        provide { Web(config("")) } {
+            for form in ["name=Apples&every=5&on=2026-03-01", "name=Bananas&every=&on=2026-03-01", "name=Cherries&every=2&on=2026-03-01"] {
+                assert http.call_req(post("/things", form)).status == 303
+            }
+            let home = text(http.call_req(http.TestReq.get("/")))
+            assert home.split_once("Cherries")?.after.contains("Apples")
+        }
+    }
+}
+
 test "what people type is escaped" {
     provide { Noon, Counted, std.sys.Stdio.Null, sql.sqlite.Memory } {
         pulse.store.open()?
